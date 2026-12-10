@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-10: BigQuery support, `--compute sidecar`, wide PTY diffs, and Dec 2026 Fusion alignment
+
+* **BigQuery support (`scripts/lc_fixtures.py`)**: `lc_fixtures.py` now
+  supports both `snowflake` and `bigquery` adapters (using `to_json_string(t)`,
+  `parse_json(...)`, backslash string escaping, backtick identifier quoting,
+  and typed-`NULL` projection for `BYTES`/`GEOGRAPHY`/`RANGE`/`INTERVAL`/`ARRAY`/`STRUCT`).
+* **`--compute sidecar` CLI alignment**: updated CLI commands, templates, and
+  docs to `--compute sidecar` (keeping `dbt pull` and the documented per-test
+  `compute: local` YAML config).
+* **Wide PTY diff capture & float-tolerant scoring (`scripts/lc_fixtures.py`)**:
+  `verify` now passes `--limit -1`, wraps `dbt test` in a 30,000-column PTY on
+  Linux so dbt does not truncate wide diff tables at 1,000 characters, strips
+  ANSI/OSC/`\r` before parsing, flags truncated diff tables (`diff truncated`),
+  and reports a secondary ULP-bounded `FLOAT64` tolerance count (`<= 4 ULP`)
+  while keeping strict matches as the headline.
+* **Pull-failure correlation (`scripts/lc_compare.py`)**: added
+  `--pull-failures target/db/sessions/last/pull/failures/relations.json` to
+  separate pull/setup failures from local-compute candidate families.
+* **Timeout & warehouse safety**: `lc_fixtures.py` warns on client-side
+  timeouts about orphaned warehouse queries (`STATEMENT_TIMEOUT_IN_SECONDS` /
+  `ABORT_DETACHED_QUERY` on Snowflake).
+* **Docs refresh**: updated `pull.md`, `source-schemas.md`,
+  `reading-results.md`, `paired-unit-tests.md`, `bug-ledger.md`, `README.md`,
+  and `SKILL.md` for December 2026 Fusion builds (`dbt 2.1.0.dev20261208`).
+
 ## Run evidence and coverage
 
 * The model comparator reports the coverage of each artifact. A local-only

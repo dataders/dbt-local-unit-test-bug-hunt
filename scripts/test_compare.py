@@ -145,3 +145,29 @@ def test_rejects_invalid_result_artifact(tmp_path, monkeypatch, capsys, data, re
         lc_compare.main()
     assert error.value.code == 2
     assert reason in capsys.readouterr().err
+
+
+def test_pull_failures_are_separated_from_candidate_families(tmp_path, monkeypatch, capsys):
+    local = run_results(
+        tmp_path / "local.json",
+        result("from_msg", "error", "Local relation db.s.raw_a is unavailable. Its previous dbt pull failed: 403"),
+        result("from_file", "error", "Table 'RAW_B' does not exist in schema dev"),
+        result("real_bug", "error", "Scalar Function with name strtok does not exist!"),
+    )
+    remote = run_results(
+        tmp_path / "remote.json",
+        result("from_msg", "success"),
+        result("from_file", "success"),
+        result("real_bug", "success"),
+    )
+    pull_failures = tmp_path / "relations.json"
+    pull_failures.write_text(json.dumps([{"database": "db", "schema": "dev", "identifier": "raw_b"}]), encoding="utf-8")
+    report, markdown = run_compare(
+        tmp_path, monkeypatch, capsys, local, "--remote", remote, "--pull-failures", pull_failures,
+    )
+    rows = {row["unique_id"].rsplit(".", 1)[-1]: row for row in report["rows"]}
+    assert rows["from_msg"]["class"] == "pull_failure"
+    assert rows["from_file"]["class"] == "pull_failure"
+    assert rows["real_bug"]["class"] == "local_only_failure"
+    assert list(report["families"]) == ["nocode: Scalar Function with name strtok does not exist!"]
+    assert "Local failures caused by a failed `dbt pull` (setup/pull, not local-compute execution) (2)" in markdown

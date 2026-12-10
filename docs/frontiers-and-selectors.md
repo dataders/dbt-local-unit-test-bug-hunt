@@ -3,8 +3,8 @@
 > **Experimental, beyond the public docs.** The public dbt docs cover local
 > compute for **unit tests** only ([`compute` config](https://docs.getdbt.com/reference/resource-configs/compute),
 > [running unit tests locally](https://docs.getdbt.com/docs/build/unit-tests#run-unit-tests-locally)).
-> Running a whole selection with `dbt run --compute local`, and `dbt pull`, are not covered there. What this page describes is what the kit's
-> authors observed on one Fusion build. It can change without notice, so check
+> Running a whole selection with `dbt run --compute sidecar`, and `dbt pull`, are not covered there. What this page describes is what the kit's
+> authors observed on recent Fusion builds. It can change without notice, so check
 > it on yours.
 
 Two named selectors drive the whole hunt:
@@ -41,7 +41,7 @@ selectors:
       union:
         # WHY:    dbt1401 "static analysis produced no logical plan" for this model.
         # LINK:   LC-004
-        # REMOVE: when `dbt run --compute local -s fct_sessions` builds.
+        # REMOVE: when `dbt run --compute sidecar -s fct_sessions` builds.
         - 'fct_sessions+'
 
         # WHY:    calls SNOWFLAKE.CORTEX.COMPLETE, which has no local equivalent.
@@ -105,7 +105,7 @@ of it:
 ```bash
 # model_x fails locally; its children should still be exercised
 dbt pull --selector local_dag --exclude model_x --exclude resource_type:test --sample 1000
-dbt run  --selector local_dag --exclude model_x --compute local
+dbt run  --selector local_dag --exclude model_x --compute sidecar
 ```
 
 Once you have several, keep them as a selector (`local_cut_points`, entries

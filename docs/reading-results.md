@@ -11,9 +11,13 @@ can overwrite it.
 
 ```bash
 cp target/run_results.json lc-local.json
-uv run $KIT/scripts/lc_compare.py --local lc-local.json --ledger BUG_LEDGER.md
+uv run $KIT/scripts/lc_compare.py --local lc-local.json \
+  --pull-failures target/db/sessions/last/pull/failures/relations.json \
+  --ledger BUG_LEDGER.md
 # optionally, against a warehouse run of the same selection:
-uv run $KIT/scripts/lc_compare.py --local lc-local.json --remote lc-remote.json --ledger BUG_LEDGER.md
+uv run $KIT/scripts/lc_compare.py --local lc-local.json --remote lc-remote.json \
+  --pull-failures target/db/sessions/last/pull/failures/relations.json \
+  --ledger BUG_LEDGER.md
 ```
 
 The report opens with counts from the retained artifacts.
@@ -40,6 +44,10 @@ models 1204/1242 pass locally | 1260 model results | candidate families 7 (3 new
   confirm each candidate with a read-only warehouse reproduction. `(3 new)`
   counts signatures absent from the ledger. Inspect an example before
   deciding whether a family represents a single cause.
+* **Pull failures** (`--pull-failures target/db/sessions/last/pull/failures/relations.json`):
+  local failures whose message says a relation's previous `dbt pull` failed or
+  names a relation from `relations.json` are separated out into their own
+  section so pull/setup issues do not pollute local-compute candidate families.
 * **Failures without a diagnostic** include blank messages and bare statuses
   such as `Error`. Check their logs before grouping them. **Data test
   failures** are listed separately because they are sensitive to sampling.
@@ -97,7 +105,10 @@ of RAM. Before recording a crash:
    count.
 
 An intermittent crash that disappears at `--threads 1` is still a finding:
-say so in the entry. An out-of-memory kill is not a bug claim on its own.
+say so in the entry. An out-of-memory kill (`SIGKILL` / cgroup OOM) is not a
+bug claim on its own — check `dmesg` / `journalctl` to tell an OOM kill apart
+from a timeout or manual interrupt, and remove any orphaned DuckDB temp spill
+files left under `target/db/` after a crash.
 If dbt seems to hang forever, look for a dead (`defunct`) `dbt-db-runner`
 process: dbt can wait on a runner that has already exited.
 
@@ -129,9 +140,11 @@ local compute in UTC. Before you record a timestamp difference:
   Some builds pin local compute to UTC whatever your host's `TZ` is, so
   changing `TZ` is not a reliable test.
 
-How local compute should pick its zone was still changing in November 2026
-(some builds print a warning when the zones differ). Record the zones in
-the entry's Environment line.
+Late November and December 2026 builds made Snowflake `TIMESTAMP_TZ`/`LTZ` and
+BigQuery `TIMESTAMP` values host-time-zone-independent and wired the session
+time zone into native `VARIANT` helpers, which eliminated most host-TZ shifts.
+Session-TZ differences between Snowflake and local compute still happen, so
+always record the zones in the entry's Environment line.
 
 ### Views look green
 
@@ -170,7 +183,17 @@ matches 11 nonempty / 1 empty | mismatches 1 | local errors 0 (0 without a diagn
   count includes cases with an unknown local outcome.
 * `value mismatch`: the model ran on both sides over identical inputs and
   returned different rows. The report shows the diff, with each cell reading
-  `warehouse -> local`.
+  `warehouse -> local`. `verify` passes `--limit -1` and runs under a wide
+  pseudo-terminal (`script` with 30,000 columns on Linux) so dbt does not
+  truncate wide diff tables at 1,000 characters.
+  * **Float-tolerant secondary count:** mismatches where *every* changed cell
+    is numeric and within 4 ULP of `FLOAT64` (and the table is not truncated)
+    are counted separately (`within 4 ULP`) while keeping strict `matches` as
+    the headline. There is deliberately no relative bound, so real precision
+    gaps (like BigQuery `BIGNUMERIC` scale-9 rounding) stay real mismatches.
+  * **Truncated diffs (`diff truncated`):** if dbt still cut rows or columns
+    (`showing only N rows/columns`), the report flags the case and never
+    credits it as float-tolerant, because hidden cells may hold any change.
 * `local error` means the local test failed over inputs for which the warehouse
   passed. Check the retained log or rerun when the cause is unknown.
 * `broken` means the warehouse test failed. Investigate the fixture or warehouse setup.

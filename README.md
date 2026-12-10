@@ -1,7 +1,7 @@
 # dbt local unit test bug hunt
 
-**Snowflake projects only.** Run **your own dbt project** under dbt v2 local compute
-(`--compute local`, which executes on DuckDB on your machine). Find
+**Snowflake and BigQuery projects.** Run **your own dbt project** under dbt v2 local compute
+(`--compute sidecar`, which executes on DuckDB on your machine). Find
 where it disagrees with your warehouse, and write the disagreements up as a
 short bug ledger for dbt Labs.
 
@@ -12,11 +12,15 @@ repos.
 
 ## What you need
 
-* A dbt project on **Snowflake**. Other warehouses are not supported: the
-  scripts generate Snowflake SQL and refuse other adapters.
-* A dbt v2 (formerly Fusion) build with `--compute local` (`dbt --version`).
-* A Snowflake profile that can **read** your project's sources. Key-pair
-  auth is best; browser SSO works for small projects.
+* A dbt project on **Snowflake** or **BigQuery**. Other warehouses are not
+  supported: the scripts generate Snowflake or BigQuery SQL and refuse other
+  adapters.
+* A dbt v2 (formerly Fusion) build with `--compute sidecar` (`dbt --version`).
+  Note: the local DuckDB runner (`dbt-db-runner`) is auto-downloaded on first
+  use and is supported on Linux and macOS (not Windows).
+* A warehouse profile that can **read** your project's sources. On Snowflake,
+  key-pair auth is best (browser SSO works for small projects); on BigQuery,
+  make sure `gcloud` / ADC credentials are fresh.
 * [`uv`](https://docs.astral.sh/uv/) for the kit's scripts (they declare
   their own dependencies).
 * Room on the machine. A small project needs little, but a large one
@@ -39,15 +43,16 @@ Local compute is **experimental**. It has two parts, and the kit uses both.
   See the [`compute` config reference](https://docs.getdbt.com/reference/resource-configs/compute) and
   [Run unit tests locally](https://docs.getdbt.com/docs/build/unit-tests#run-unit-tests-locally). The kit's paired tests use
   exactly this.
-* **Beyond the public docs:** the `--compute local` CLI flag, running whole
-  projects locally (`dbt run --compute local`), and `dbt pull`. Current
-  Fusion builds accept them, but they are not documented. Treat everything
-  the kit says about them as observed behavior on one build, not as a
-  product contract.
+* **Beyond the public docs:** the `--compute sidecar` CLI flag (listed in
+  `dbt run/test/pull --help` alongside `remote`, `inline`, and `service`),
+  running whole projects locally (`dbt run --compute sidecar`), and
+  `dbt pull`. Current Fusion builds accept them, but they are not documented.
+  Treat everything the kit says about them as observed behavior on recent
+  builds, not as a product contract.
 
-Error messages may say `sidecar`. That means the same thing as `local`.
-`--compute` may not appear in `dbt --help` on your build; it is accepted
-anyway.
+The CLI flag is `--compute sidecar`, while the documented per-test YAML config
+for unit tests is `compute: local` (Fusion also accepts `compute: sidecar` in
+unit tests). Both run on the same local DuckDB sidecar runner.
 
 ## Quickstart
 
@@ -59,16 +64,19 @@ export DBT_ENGINE_EXPERIMENTAL_LOCAL_UNIT_TESTS=true   # documented opt-in for l
 cat $KIT/templates/selectors.lc-kit.yml       # paste under `selectors:` in selectors.yml
 cp  $KIT/templates/BUG_LEDGER.md BUG_LEDGER.md
 dbt compile && dbt ls --selector local_dag --resource-type model | wc -l
-dbt show --compute remote --inline "show parameters like 'TIMEZONE' in session"   # note it, and `date +%Z`
+# Snowflake: note session TZ and `date +%Z`
+dbt show --compute remote --inline "show parameters like 'TIMEZONE' in session"
 
 # 1. pull a sample of the probe's inputs (experimental, undocumented: always --sample, --preview first)
 dbt pull --selector local_dag --exclude resource_type:test --sample 1000 --preview
 dbt pull --selector local_dag --exclude resource_type:test --sample 1000
 
 # 2. run the probe locally (experimental, undocumented) and group the failures
-dbt run --selector local_dag --compute local      # repeat until the pass count stops growing
+dbt run --selector local_dag --compute sidecar    # repeat until the pass count stops growing
 cp target/run_results.json lc-local-1.json
-uv run $KIT/scripts/lc_compare.py --local lc-local-1.json --ledger BUG_LEDGER.md
+uv run $KIT/scripts/lc_compare.py --local lc-local-1.json \
+  --pull-failures target/db/sessions/last/pull/failures/relations.json \
+  --ledger BUG_LEDGER.md
 
 # 3. paired unit tests on fixed inputs and a harvested warehouse expectation
 uv run $KIT/scripts/lc_fixtures.py all --select 'models/staging/*'

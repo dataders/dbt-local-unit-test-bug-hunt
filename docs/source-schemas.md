@@ -23,7 +23,7 @@ from and which engine types hold them.
    *target* names, even with `--defer`: a dev schema missing the model, or
    holding a stale copy, is a setup problem
    ([pull.md](pull.md#pull-reads-your-target-not-production)).
-3. `dbt run --compute local` renders the names again and looks for those
+3. `dbt run --compute sidecar` renders the names again and looks for those
    files.
 
 So **pull and run must agree on target, vars, and target path**. If you
@@ -55,9 +55,8 @@ Things that do differ locally and are worth knowing:
   short column list may only mean the sample lacked a value
   ([pull.md](pull.md#sampling)).
 * **Relation discovery** (`dbt_utils.get_relations_by_pattern` and similar)
-  answers from a cache that pull fills. On builds from November 2026 it was
-  filled by `pull --select` but not by `pull --selector`, and capped at 500
-  relations. A cache miss names the pull command to run.
+  answers from a cache that pull fills. A cache miss names the pull command
+  to run; check `--preview` if a selector-based pull misses expected relations.
 * **Hard-coded relation names.** A model that reads `my_db.my_schema.t`
   directly, with no `ref()` or `source()`, has no edge in the DAG, so pull
   never fetches `t` and the model fails locally. That is a product boundary,
@@ -66,20 +65,40 @@ Things that do differ locally and are worth knowing:
 
 ## Types
 
-Pulled data is converted to DuckDB types. Observed on Snowflake:
+Pulled data is converted to DuckDB types (backed by dbt's `DuckDBExtended`
+driver with native Snowflake/BigQuery helpers).
 
-| Snowflake | Local (Parquet/DuckDB) | Watch for |
+### Snowflake
+
+| Snowflake | Local (DuckDB / native helpers) | Watch for |
 |---|---|---|
-| `TEXT`, `VARCHAR(n)` | `VARCHAR` | length limits are not enforced locally |
-| `NUMBER(38,0)` | `BIGINT` | values beyond ±9.2e18 do not fit |
-| `NUMBER(p,s)`, s > 0 | `DECIMAL(p,s)` | arithmetic result scale can differ |
-| `FLOAT` | `DOUBLE` | last-digit differences after aggregation |
-| `FLOAT` in a table that also has `VARIANT` columns | can come back as 32-bit `FLOAT` on some builds | more than last-digit drift; check the local `describe` |
-| `TIMESTAMP_NTZ` | `TIMESTAMP` | digits beyond microseconds are dropped; some builds mis-read years before 1677 or after 2262 |
-| `TIMESTAMP_TZ` | `TIMESTAMP WITH TIME ZONE` | the per-value offset is not kept: values come back as UTC instants |
-| `TIMESTAMP_LTZ` | `TIMESTAMP WITH TIME ZONE` | rendered in the *local* session time zone, see [reading-results.md](reading-results.md#time-zones) |
-| `VARIANT`, `OBJECT`, `ARRAY` | `JSON` or nested types | path access, `parse_json` strictness, `::type` casts; if pull cannot describe them they fall back to `VARCHAR` with a warning; JSON text with `\xHH` escapes fails locally (`Malformed JSON ... invalid escaped character`) |
-| `BOOLEAN`, `DATE`, `TIME` | same | |
+| `TEXT`, `VARCHAR(n)` | `VARCHAR` | December 2026 builds enforce `VARCHAR(n)` length on `CAST`/`TRY_CAST`; older builds did not |
+| `NUMBER(38,0)` | `BIGINT` / wide decimal | values beyond ±9.2e18 need wide decimal handling |
+| `NUMBER(p,s)`, s > 0 | `DECIMAL(p,s)` | arithmetic / `AVG` result scale (much improved in Dec 2026) |
+| `FLOAT` | `DOUBLE` | last-digit differences after aggregation (within a few ULPs) |
+| `TIMESTAMP_NTZ` | `TIMESTAMP` | December 2026 builds preserve full fractional digits; older builds truncated below microseconds or mis-read years outside 1677–2262 |
+| `TIMESTAMP_TZ` | `TIMESTAMP WITH TIME ZONE` | December 2026 builds are host-TZ-independent; per-value offsets may still normalize to instants |
+| `TIMESTAMP_LTZ` | `TIMESTAMP WITH TIME ZONE` | hydrated as timestamps in Dec 2026; rendered in the session time zone, see [reading-results.md](reading-results.md#time-zones) |
+| `VARIANT`, `OBJECT`, `ARRAY` | native `VARIANT` (Dec 2026) or `JSON` | native Snowflake `VARIANT` and semi-structured hydration landed in late Nov / Dec 2026; check path access, `PARSE_JSON` strictness, and `::type` casts on older builds |
+| `BOOLEAN`, `DATE`, `TIME` | same | `TIME` fractional digits preserved on Dec 2026 builds |
+
+### BigQuery
+
+| BigQuery | Local (DuckDB / native helpers) | Watch for |
+|---|---|---|
+| `STRING` | `VARCHAR` | collation (`COLLATE`) and regex dialect differences |
+| `INT64` | `BIGINT` | |
+| `FLOAT64` | `DOUBLE` | last-digit differences after aggregation (within a few ULPs) |
+| `NUMERIC` | `DECIMAL(38,9)` | division precision and `CAST(... AS STRING)` formatting |
+| `BIGNUMERIC` | wide decimal / limited | scale-9 rounding gaps (not `FLOAT64` noise); some builds gate scale-9 rounding behind `DBT_ENGINE_EXPERIMENTAL_BIGNUMERIC_ROUND_SCALE_9` |
+| `DATE`, `DATETIME`, `TIME`, `TIMESTAMP` | DuckDB temporal types | `TIMESTAMP` is UTC instant (host-TZ-independent on Dec 2026 builds); `FORMAT_DATE`/`LAST_DAY` specifiers |
+| `JSON` | `JSON` | `JSON_VALUE` / `JSON_QUERY` / `JSON_VALUE_ARRAY` edge cases |
+| `ARRAY<T>`, `STRUCT<...>` | DuckDB `LIST` / `STRUCT` | `UNNEST ... WITH OFFSET`, correlated `JOIN UNNEST`, empty structs; nulled in `lc_fixtures.py` fixtures (schema preserved via typed `NULL`) |
+| `BYTES`, `GEOGRAPHY` | `BLOB` / limited | nulled in `lc_fixtures.py` fixtures |
+
+BigQuery uses backtick-quoted identifiers (`` `my-project.dataset.table` ``).
+Project IDs with hyphens or reserved keywords in generated DDL/macros are
+worth watching if they fail only locally.
 
 To see the local schema of a pulled relation:
 

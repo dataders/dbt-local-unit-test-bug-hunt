@@ -1,11 +1,13 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Compare a local (`--compute local`) run against the warehouse and group
+"""Compare a local (`--compute sidecar`) run against the warehouse and group
 local failures into candidate bug families.
 
     uv run $KIT/scripts/lc_compare.py --local target/run_results.json \
-        [--remote path/to/warehouse/run_results.json] [--ledger BUG_LEDGER.md]
+        [--remote path/to/warehouse/run_results.json] \
+        [--pull-failures target/db/sessions/last/pull/failures/relations.json] \
+        [--ledger BUG_LEDGER.md]
 
 Copy `target/run_results.json` aside after each run. The next dbt invocation
 can overwrite it. A warehouse result must pass for the same node to label an
@@ -111,8 +113,65 @@ def classify(uid: str, local: str, remote: str) -> str:
     return "local_only_failure" if remote == "pass" else "unverified_local_failure"
 
 
-def compare(local: dict[str, dict], remote: dict[str, dict] | None) -> list[dict]:
+PULL_UNAVAILABLE_RE = re.compile(
+    r"Local relation .* is unavailable\. Its previous dbt pull failed|"
+    r"Pull could not start because no warehouse connection was available",
+    re.IGNORECASE,
+)
+
+
+def load_pull_failures(path: Path | None) -> set[str]:
+    """Load failed relation names from `target/db/sessions/last/pull/failures/relations.json`."""
+    if not path:
+        return set()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    if isinstance(data, dict):
+        items = data.get("relations") if isinstance(data.get("relations"), list) else None
+        if items is None:
+            for key in data:
+                if isinstance(key, str) and key.strip():
+                    names.add(key.strip().lower())
+            return names
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ValueError(f"{path} must be a JSON object or array")
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            names.add(item.strip().lower())
+        elif isinstance(item, dict):
+            for field in ("relation", "fqn", "name", "table"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    names.add(val.strip().lower())
+            parts = [str(item[k]).strip() for k in ("database", "schema", "identifier") if item.get(k)]
+            if parts:
+                names.add(".".join(parts).lower())
+                names.add(parts[-1].lower())
+    return names
+
+
+def matches_pull_failure(message: str, failed_relations: set[str]) -> bool:
+    if not message:
+        return False
+    if PULL_UNAVAILABLE_RE.search(message):
+        return True
+    if not failed_relations:
+        return False
+    lowered = message.lower()
+    if "does not exist" not in lowered and "not found" not in lowered and "unavailable" not in lowered:
+        return False
+    return any(rel in lowered for rel in failed_relations)
+
+
+def compare(
+    local: dict[str, dict],
+    remote: dict[str, dict] | None,
+    pull_failures: set[str] | None = None,
+) -> list[dict]:
     remote_rows = remote if remote is not None else {}
+    failed_pulls = pull_failures or set()
     rows = []
     for uid in sorted(local.keys() | remote_rows.keys()):
         local_result = local.get(uid)
@@ -122,6 +181,8 @@ def compare(local: dict[str, dict], remote: dict[str, dict] | None) -> list[dict
         cls = classify(uid, local_outcome, remote_outcome)
         raw_message = local_result.get("message") if local_result is not None else None
         message = raw_message if isinstance(raw_message, str) else ""
+        if cls in CANDIDATE_CLASSES and matches_pull_failure(message, failed_pulls):
+            cls = "pull_failure"
         normalized_message = " ".join(message.strip().lower().rstrip(".:!").split())
         message_signature = None
         if cls in CANDIDATE_CLASSES and normalized_message not in STATUS_ONLY_MESSAGES:
@@ -174,8 +235,9 @@ def known_signatures(ledger: Path | None) -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--local", type=Path, required=True, help="run_results.json from the --compute local run")
+    parser.add_argument("--local", type=Path, required=True, help="run_results.json from the --compute sidecar run")
     parser.add_argument("--remote", type=Path, help="run_results.json from a warehouse run of the same selection")
+    parser.add_argument("--pull-failures", type=Path, help="pull failures JSON (e.g. target/db/sessions/last/pull/failures/relations.json)")
     parser.add_argument("--ledger", type=Path, help="BUG_LEDGER.md; families already recorded are marked")
     parser.add_argument("--json", type=Path, help="also write the full comparison here")
     args = parser.parse_args()
@@ -183,10 +245,11 @@ def main() -> int:
     try:
         local = load(args.local)
         remote = load(args.remote) if args.remote else None
+        pull_failures = load_pull_failures(args.pull_failures)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     known = known_signatures(args.ledger)
-    rows = compare(local, remote)
+    rows = compare(local, remote, pull_failures=pull_failures)
     coverage = model_coverage(rows, remote_supplied=remote is not None)
     measured_locally = coverage["local_passed"] + coverage["local_failed"]
     counts = collections.Counter(r["class"] for r in rows)
@@ -237,6 +300,7 @@ def main() -> int:
         out += [f"\n## Local failures without a diagnostic ({len(no_diagnostic)})\n"]
         out += [f"- {r['unique_id']} (warehouse {r['remote_outcome']})" for r in no_diagnostic[:50]]
     sections = {
+        "pull_failure": "Local failures caused by a failed `dbt pull` (setup/pull, not local-compute execution)",
         "local_test_failure": "Data tests that fail only locally (check sampling first)",
         "unverified_local_test_failure": "Local data test failures with unverified warehouse outcomes",
         "local_warning": "Local warnings",

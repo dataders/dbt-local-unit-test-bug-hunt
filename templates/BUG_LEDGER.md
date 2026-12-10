@@ -25,7 +25,7 @@ Do not paste real customer data: minimal repros use made-up literals.
   -- models/lc_repro.sql
   select ...
   ```
-  `dbt show --select lc_repro --compute remote` vs `--compute local`
+  `dbt show --select lc_repro --compute remote` vs `--compute sidecar`
 - **Kind:** <dialect (one SQL statement shows it) | framework (needs a dbt project)>
 - **Suspected layer:** <pull | compile | translation | execution | macros | unknown>. Hypothesis: <why>
 - **Claim boundary:** <what this does not show>

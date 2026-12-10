@@ -4,7 +4,8 @@
 # ///
 """Generate paired (remote vs local) dbt unit tests from warehouse samples.
 
-Snowflake projects only: the generated SQL is Snowflake dialect.
+Supports Snowflake and BigQuery projects (dialect-specific SQL is chosen from
+the manifest's ``adapter_type``).
 
 Each generated unit test runs one model on a small, fixed input set:
 
@@ -45,10 +46,12 @@ import decimal
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -108,17 +111,39 @@ PERSON_PARTS = {
 # `where status = 'active'` (or `in`, `like`, ...) match nothing.
 SQL_LITERAL_RE = re.compile(r"'((?:[^']|'')*)'")
 
-# The kit supports Snowflake only. The SQL below (row serialization, literals,
-# type names) is Snowflake dialect; other adapters are refused in main().
-SUPPORTED_ADAPTERS = {"snowflake"}
+# Supported warehouse adapters. Dialect-specific SQL (row serialization,
+# string escaping, identifier quoting, type handling) dispatches on this.
+SUPPORTED_ADAPTERS = {"snowflake", "bigquery"}
 # One row of a subquery as a JSON string, so many relations of different
 # shapes can share one `dbt show` (a UNION ALL of key + JSON row).
-ROW_JSON = "to_json(object_construct_keep_null(*))"
+ROW_JSON_BY_ADAPTER = {
+    "snowflake": "to_json(object_construct_keep_null(*))",
+    "bigquery": "to_json_string(t)",
+}
 SEMI_STRUCTURED = {"variant", "object", "array"}
 # Column types a fixture literal cannot carry; their values are nulled (the
 # oracle is computed from the fixture, so this narrows coverage, not truth).
-UNSUPPORTED_TYPE_RE = re.compile(r"^(binary|varbinary|geography|geometry|vector)\b", re.IGNORECASE)
+UNSUPPORTED_TYPE_RE_BY_ADAPTER = {
+    "snowflake": re.compile(r"^(binary|varbinary|geography|geometry|vector)\b", re.IGNORECASE),
+    "bigquery": re.compile(r"^(bytes|geography|range|interval|array|struct)\b", re.IGNORECASE),
+}
 SIMPLE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Float-tolerant scoring for paired unit-test diffs (secondary to strict match).
+MAX_ULPS = 4
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_TRUNCATED_RE = re.compile(r"showing only \d+ (?:rows|columns)")
+_DIFF_CELL_RE = re.compile(r"(?:^|[│┆|])\s*([^┆│|\n]*?)\s+->\s+([^┆│|\n]*?)\s*(?=[┆│|])", re.M)
+
+
+def row_json_expr(adapter: str = "snowflake") -> str:
+    return ROW_JSON_BY_ADAPTER[adapter]
+
+
+def is_unsupported_type(sql_type: str, adapter: str = "snowflake") -> bool:
+    pattern = UNSUPPORTED_TYPE_RE_BY_ADAPTER.get(adapter, UNSUPPORTED_TYPE_RE_BY_ADAPTER["snowflake"])
+    return bool(pattern.search(sql_type.strip()))
 
 
 # --------------------------------------------------------------------------- #
@@ -267,27 +292,79 @@ class Run:
     seconds: float
     stdout: str
     stderr: str
+    launched_as: list[str] | None = None
+
+
+def wrap_wide_pty(command: list[str]) -> list[str] | None:
+    """Wrap a command in a wide pseudo-terminal on Linux so dbt does not
+    truncate wide unit-test diff tables at 1,000 characters."""
+    if sys.platform != "linux" or shutil.which("script") is None:
+        return None
+    inner = f"stty cols 30000 rows 50; exec {shlex.join(command)} </dev/null"
+    return ["env", "SHELL=/bin/sh", "script", "-qec", inner, "/dev/null"]
+
+
+def strip_ansi(text: str) -> str:
+    """Remove OSC/ANSI escape codes and normalize CR/CRLF from PTY output."""
+    return _ANSI_RE.sub("", _OSC_RE.sub("", text)).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def ulps(a: float, b: float) -> int:
+    """Distance between two finite doubles in units in the last place."""
+    def key(x: float) -> int:
+        i: int = struct.unpack("<q", struct.pack("<d", x))[0]
+        return i if i >= 0 else -(i & 0x7FFFFFFFFFFFFFFF)
+    return abs(key(a) - key(b))
+
+
+def float_close(a: str, b: str, max_ulps: int = MAX_ULPS) -> bool:
+    try:
+        x, y = float(a), float(b)
+    except ValueError:
+        return False
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return x == y
+    return ulps(x, y) <= max_ulps
+
+
+def diff_verdict(block: str, max_ulps: int = MAX_ULPS) -> dict[str, Any]:
+    """Score a failed unit-test diff block for ULP-bounded FLOAT64 tolerance.
+
+    A truncated table is never credited as a float-tolerant pass because hidden
+    cells may hold any non-float difference.
+    """
+    clean = strip_ansi(block)
+    cells = _DIFF_CELL_RE.findall(clean)
+    truncated = _TRUNCATED_RE.search(clean) is not None
+    visible_ok = all(float_close(a, b, max_ulps) for a, b in cells)
+    return {
+        "changed_cells": len(cells),
+        "tolerant_pass": not truncated and bool(cells) and visible_ok,
+        "truncated": truncated,
+    }
 
 
 def run_dbt(
     args: argparse.Namespace, argv: list[str], label: str, *,
-    log_output: bool = True, log_dir: Path | None = None,
+    log_output: bool = True, log_dir: Path | None = None, use_pty: bool = False,
 ) -> Run:
     command = [args.dbt, *argv]
     if args.dbt_args:
         command += shlex.split(args.dbt_args)
+    launched = wrap_wide_pty(command) if use_pty else None
+    exec_cmd = launched or command
     # Opt in to local unit tests; drop any DBT_COMPUTE so the warehouse side is
     # decided by each test's `compute` config, never by the caller's shell.
     env = {k: v for k, v in os.environ.items() if k != "DBT_COMPUTE"} | {OPT_IN_ENV: "true"}
     started = time.monotonic()
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout, env=env)
-        result = Run(command, proc.returncode, time.monotonic() - started, proc.stdout, proc.stderr)
+        proc = subprocess.run(exec_cmd, capture_output=True, text=True, timeout=args.timeout, env=env)
+        result = Run(command, proc.returncode, time.monotonic() - started, proc.stdout, proc.stderr, launched)
     except subprocess.TimeoutExpired as exc:
         result = Run(command, 124, time.monotonic() - started, *(
             data.decode(errors="replace") if isinstance(data, bytes) else data or ""
             for data in (exc.stdout, exc.stderr)
-        ))
+        ), launched)
     log = (log_dir if log_dir is not None else args.work_dir / "logs") / f"{label}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     header = f"$ {shlex.join(command)}\nexit={result.code} seconds={result.seconds:.1f}\n"
@@ -326,6 +403,16 @@ def show(args: argparse.Namespace, sql: str, label: str, limit: int) -> list[dic
         (args.work_dir / "logs" / f"{label}.log").write_text(
             f"$ {shlex.join(result.argv[:4])} ...\nexit={result.code}\n{redact(tail)}\n"
         )
+        if result.code == 124:
+            print(
+                f"warning: dbt show timed out ({label}) after {args.timeout}s; killing dbt does not "
+                "cancel the warehouse query — cancel any running query in your warehouse and consider "
+                "setting STATEMENT_TIMEOUT_IN_SECONDS / ABORT_DETACHED_QUERY",
+                file=sys.stderr,
+            )
+            raise RuntimeError(
+                f"dbt show timed out ({label}) after {args.timeout}s; see {args.work_dir / 'logs' / (label + '.log')}"
+            )
         raise RuntimeError(f"dbt show failed ({label}); see {args.work_dir / 'logs' / (label + '.log')}")
     return parse_rows(result.stdout)
 
@@ -344,8 +431,17 @@ def get(row: dict[str, Any], name: str) -> Any:
     raise KeyError(name)
 
 
-def sql_string(value: str) -> str:
-    # Snowflake string literals process backslash escapes ('\\"' is '"'), so JSON
+def sql_string(value: str, adapter: str = "snowflake") -> str:
+    if adapter == "bigquery":
+        # BigQuery single-quoted string literals use backslash escapes.
+        escaped = (
+            value.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        )
+        return f"'{escaped}'"
+    # Snowflake string literals process backslash escapes ('\"' is '"'), so JSON
     # text with escaped quotes would no longer parse. Double each backslash.
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
@@ -373,18 +469,28 @@ def bisect(items: list, label: str, fetch, on_single_failure) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def normalize_type(data_type: str) -> str:
-    """Snowflake reports TEXT as `character varying(16777216)`; spell it `varchar`."""
+def normalize_type(data_type: str, adapter: str = "snowflake") -> str:
+    """Normalize warehouse-reported type spellings for SQL CAST expressions."""
     t = data_type.strip()
-    m = re.fullmatch(r"character varying\((\d+)\)", t, re.IGNORECASE)
-    if m:
-        return "varchar" if m.group(1) == "16777216" else f"varchar({m.group(1)})"
+    if adapter == "snowflake":
+        # Snowflake reports TEXT as `character varying(16777216)`; spell it `varchar`.
+        m = re.fullmatch(r"character varying\((\d+)\)", t, re.IGNORECASE)
+        if m:
+            return "varchar" if m.group(1) == "16777216" else f"varchar({m.group(1)})"
     return t
+
+
+def _jinja_sql_escape(adapter: str) -> str:
+    if adapter == "bigquery":
+        return '| replace("\\\\", "\\\\\\\\") | replace("\'", "\\\\\'")'
+    return '| replace("\'", "\'\'")'
 
 
 def fetch_schemas(args: argparse.Namespace, inputs: list[Input], cache: dict) -> None:
     """Exact column lists and types for each input relation, via the adapter."""
     pending = [i for i in inputs if i.unique_id not in cache["schemas"]]
+    adapter = getattr(args, "adapter", "snowflake")
+    escape_filter = _jinja_sql_escape(adapter)
 
     def fetch(batch: list[Input], label: str) -> None:
         parts = []
@@ -392,8 +498,8 @@ def fetch_schemas(args: argparse.Namespace, inputs: list[Input], cache: dict) ->
             parts.append(
                 "{% set cols = adapter.get_columns_in_relation(" + item.expression + ") %}"
                 f"select '{item.key}' as lc_key, "
-                "'{{ tojson(cols | map(attribute=\"name\") | list) | replace(\"'\", \"''\") }}' as lc_names, "
-                "'{{ tojson(cols | map(attribute=\"data_type\") | list) | replace(\"'\", \"''\") }}' as lc_types"
+                f"'{{{{ tojson(cols | map(attribute=\"name\") | list) {escape_filter} }}}}' as lc_names, "
+                f"'{{{{ tojson(cols | map(attribute=\"data_type\") | list) {escape_filter} }}}}' as lc_types"
             )
         rows = show(args, "\nunion all\n".join(parts), label, limit=len(batch) + 1)
         by_key = {get(r, "lc_key"): r for r in rows}
@@ -402,7 +508,7 @@ def fetch_schemas(args: argparse.Namespace, inputs: list[Input], cache: dict) ->
             names, types = json.loads(get(row, "lc_names")), json.loads(get(row, "lc_types"))
             if not names:
                 raise ValueError(f"no columns for {item.unique_id}")
-            cache["schemas"][item.unique_id] = [[n, normalize_type(t)] for n, t in zip(names, types)]
+            cache["schemas"][item.unique_id] = [[n, normalize_type(t, adapter)] for n, t in zip(names, types)]
 
     def failed(item: Input, error: str) -> None:
         cache["schema_errors"][item.unique_id] = error
@@ -416,6 +522,7 @@ def fetch_schemas(args: argparse.Namespace, inputs: list[Input], cache: dict) ->
 def fetch_samples(args: argparse.Namespace, inputs: list[Input], cache: dict) -> None:
     pending = [i for i in inputs if i.unique_id not in cache["samples"] and i.unique_id in cache["schemas"]]
     loads = json.JSONDecoder(parse_float=decimal.Decimal).decode
+    row_json = row_json_expr(getattr(args, "adapter", "snowflake"))
 
     def fetch_batch(batch: list[Input], label: str) -> None:
         if len(batch) == 1:
@@ -426,7 +533,7 @@ def fetch_samples(args: argparse.Namespace, inputs: list[Input], cache: dict) ->
             cache["samples"][item.unique_id] = [jsonable(r) for r in rows]
             return
         parts = [
-            f"select '{i.key}' as lc_key, {ROW_JSON} as lc_row "
+            f"select '{i.key}' as lc_key, {row_json} as lc_row "
             f"from (select * from {i.jinja} limit {args.sample_rows}) as t"
             for i in batch
         ]
@@ -512,24 +619,35 @@ def anonymize(column: str, value: Any, keep: frozenset[str] | set[str] = frozens
     return f"anon_{digest}"
 
 
-def identifier(name: str) -> str:
+def identifier(name: str, adapter: str = "snowflake") -> str:
     if SIMPLE_IDENTIFIER.match(name):
         return name
+    if adapter == "bigquery":
+        return "`" + name.replace("`", "\\`") + "`"
     return '"' + name.replace('"', '""') + '"'
 
 
-def literal(value: Any, sql_type: str) -> str:
+def literal(value: Any, sql_type: str, adapter: str = "snowflake") -> str:
     if value is None:
         return f"cast(null as {sql_type})"
-    base = sql_type.split("(")[0].strip().lower()
+    base = sql_type.split("(")[0].split("<")[0].strip().lower()
+    if adapter == "bigquery":
+        if base == "json":
+            text = value if isinstance(value, str) else json.dumps(unjson_plain(value), sort_keys=True)
+            return f"parse_json({sql_string(text, adapter)})"
+        if isinstance(value, bool):
+            return f"cast({'true' if value else 'false'} as {sql_type})"
+        if isinstance(value, (dict, list)):
+            value = json.dumps(unjson_plain(value), sort_keys=True)
+        return f"cast({sql_string(str(value), adapter)} as {sql_type})"
     if base in SEMI_STRUCTURED:
         text = value if isinstance(value, str) else json.dumps(unjson_plain(value), sort_keys=True)
-        return f"cast(parse_json({sql_string(text)}) as {sql_type})"
+        return f"cast(parse_json({sql_string(text, adapter)}) as {sql_type})"
     if isinstance(value, bool):
         return f"cast({'true' if value else 'false'} as {sql_type})"
     if isinstance(value, (dict, list)):
         value = json.dumps(unjson_plain(value), sort_keys=True)
-    return f"cast({sql_string(str(value))} as {sql_type})"
+    return f"cast({sql_string(str(value), adapter)} as {sql_type})"
 
 
 def unjson_plain(value: Any) -> Any:
@@ -545,7 +663,7 @@ def unjson_plain(value: Any) -> Any:
 
 def project_rows(
     rows: list[dict[str, Any]], schema: list[list[str]], anonymize_pii: bool,
-    keep: frozenset[str] | set[str] = frozenset(),
+    keep: frozenset[str] | set[str] = frozenset(), adapter: str = "snowflake",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Project sampled rows onto the relation's real columns.
 
@@ -556,7 +674,7 @@ def project_rows(
     lookup = {n.lower(): n for n in names}
     dropped: set[str] = set()
     nulled: set[str] = set()
-    unsupported = {n for n, t in schema if UNSUPPORTED_TYPE_RE.search(t.strip())}
+    unsupported = {n for n, t in schema if is_unsupported_type(t, adapter)}
     projected = []
     for row in rows:
         out: dict[str, Any] = {n: None for n in names}
@@ -574,13 +692,13 @@ def project_rows(
     return projected, {"dropped_row_keys": sorted(dropped), "nulled_unsupported": sorted(nulled)}
 
 
-def rows_sql(rows: list[dict[str, Any]], schema: list[list[str]]) -> str:
+def rows_sql(rows: list[dict[str, Any]], schema: list[list[str]], adapter: str = "snowflake") -> str:
     if not rows:
-        cols = ", ".join(f"{literal(None, t)} as {identifier(n)}" for n, t in schema)
+        cols = ", ".join(f"{literal(None, t, adapter)} as {identifier(n, adapter)}" for n, t in schema)
         return f"select * from (select {cols}) as lc_empty where 1 = 0"
     selects = []
     for row in rows:
-        cols = ",\n  ".join(f"{literal(row[n], t)} as {identifier(n)}" for n, t in schema)
+        cols = ",\n  ".join(f"{literal(row[n], t, adapter)} as {identifier(n, adapter)}" for n, t in schema)
         selects.append("select\n  " + cols)
     return "\nunion all\n".join(selects)
 
@@ -600,16 +718,22 @@ def macro_overrides(case: Case, extra: dict[str, Any]) -> dict[str, Any]:
     return overrides
 
 
-def test_payload(case: Case, cache: dict, extra_overrides: dict, anonymize_pii: bool) -> tuple[dict, dict]:
+def test_payload(
+    case: Case, cache: dict, extra_overrides: dict, anonymize_pii: bool, adapter: str = "snowflake",
+) -> tuple[dict, dict]:
     given, notes = [], {}
     for item in case.inputs:
         schema = cache["schemas"][item.unique_id]
         rows, note = project_rows(
-            [r for r in cache["samples"].get(item.unique_id, [])], schema, anonymize_pii, frozenset(case.literals)
+            [r for r in cache["samples"].get(item.unique_id, [])],
+            schema,
+            anonymize_pii,
+            frozenset(case.literals),
+            adapter=adapter,
         )
         if note["dropped_row_keys"] or note["nulled_unsupported"]:
             notes[item.unique_id] = note
-        given.append({"input": item.expression, "format": "sql", "rows": rows_sql(rows, schema)})
+        given.append({"input": item.expression, "format": "sql", "rows": rows_sql(rows, schema, adapter=adapter)})
     test: dict[str, Any] = {
         "name": case.test_name,
         "model": case.name,
@@ -703,7 +827,7 @@ def command_scaffold(args: argparse.Namespace) -> int:
         if missing:
             skipped[case.unique_id] = "no schema/sample for input(s): " + ", ".join(missing)
             continue
-        payload, case_notes = test_payload(case, cache, extra, not args.no_anonymize)
+        payload, case_notes = test_payload(case, cache, extra, not args.no_anonymize, adapter=args.adapter)
         path = args.tests_dir / case.filename
         if path.is_file() and not args.refresh:
             # Keep an existing test (and its harvested expect) unless asked.
@@ -824,13 +948,14 @@ def command_harvest(args: argparse.Namespace) -> int:
         except ValueError as error:
             set_aside[case.unique_id] = str(error)
     by_id = {c.unique_id: c for c in cases}
+    row_json = row_json_expr(getattr(args, "adapter", "snowflake"))
 
     def fetch(batch: list[str], label: str) -> None:
         runs = []
         for attempt in range(2):
             if len(batch) > 1:
                 parts = [
-                    f"select '{by_id[u].test_name}' as lc_key, {ROW_JSON} as lc_row from ({queries[u]}) as t"
+                    f"select '{by_id[u].test_name}' as lc_key, {row_json} as lc_row from ({queries[u]}) as t"
                     for u in batch
                 ]
                 rows = show(args, "\nunion all\n".join(parts), f"{label}-{attempt}", limit=(args.max_expect_rows + 1) * len(batch))
@@ -931,13 +1056,15 @@ def run_paired(
     names = {c.side(side): c for c in cases for side in ("remote", "local")}
     with tempfile.TemporaryDirectory(prefix="dbt-", dir=run_dir) as scratch:
         target = Path(scratch) / "target"
-        argv = ["test", "--resource-type", "unit_test", "--select", *names,
-                "--target-path", str(target)]
-        result = run_dbt(args, argv, "verify", log_dir=run_dir)
+        argv = ["test", "--resource-type", "unit_test", "--limit", "-1",
+                "--select", *names, "--target-path", str(target)]
+        result = run_dbt(args, argv, "verify", log_dir=run_dir, use_pty=True)
         results_path = target / "run_results.json"
         artifact = results_path.read_bytes() if results_path.is_file() else None
 
-    evidence = {"exit_code": result.code, "log": "verify.log"}
+    evidence: dict[str, Any] = {"exit_code": result.code, "log": "verify.log"}
+    if result.launched_as:
+        evidence["launched_as"] = result.launched_as
     if artifact is None:
         return {}, {**evidence, "error": "dbt did not write run_results.json"}
     (run_dir / "run_results.json").write_bytes(artifact)
@@ -959,9 +1086,11 @@ def run_paired(
             uid += f".v{case.version}"
         wanted[uid] = name
 
-    diffs = failure_blocks(result.stdout)
+    clean_stdout = strip_ansi(result.stdout)
+    clean_stderr = strip_ansi(result.stderr)
+    diffs = failure_blocks(clean_stdout)
     errors = {}
-    for block in error_blocks(result.stdout + "\n" + result.stderr):
+    for block in error_blocks(clean_stdout + "\n" + clean_stderr):
         tokens = set(re.findall(r"\w+", block))
         mentioned = names.keys() & tokens
         if len(mentioned) == 1:
@@ -990,7 +1119,7 @@ def failure_blocks(stdout: str) -> dict[str, str]:
     """`Test failed: <name>` sections (the expected -> actual diff tables)."""
     blocks: dict[str, str] = {}
     current, lines = None, []
-    for line in stdout.splitlines():
+    for line in strip_ansi(stdout).splitlines():
         if line.startswith("Test failed: ") or line.startswith("==="):
             if current:
                 blocks[current] = "\n".join(lines).strip()
@@ -1080,11 +1209,15 @@ def command_verify(args: argparse.Namespace) -> int:
             if not fixture.is_file() or hashlib.sha256(fixture.read_bytes()).hexdigest() != digest:
                 reason = "fixture changed during verification"
         r, l = results.get(case.side("remote")), results.get(case.side("local"))
+        cls = "unknown" if reason else classify(r, l, expect_rows == 0)
+        verdict = diff_verdict(l["diff"]) if cls == "mismatch" and l and l.get("diff") else None
         rows.append({
             "model": case.name, "model_id": case.unique_id, "test": case.test_name,
-            "class": "unknown" if reason else classify(r, l, expect_rows == 0),
+            "class": cls,
             "remote": r, "local": l, "expect_rows": expect_rows, "fixture_sha256": digest,
             "reason": reason,
+            "float_tolerant": bool(verdict["tolerant_pass"]) if verdict else False,
+            "diff_truncated": bool(verdict["truncated"]) if verdict else False,
         })
     counts = collections.Counter(r["class"] for r in rows)
     warehouse_pass = sum(not row["reason"] and (row["remote"] or {}).get("status") == "pass" for row in rows)
@@ -1092,20 +1225,46 @@ def command_verify(args: argparse.Namespace) -> int:
         row["class"] == "local_error" and row["local"]["message"].strip().lower() in BARE_STATUS
         for row in rows
     )
+    float_tolerant = sum(row["float_tolerant"] for row in rows)
+    diff_truncated = sum(row["diff_truncated"] for row in rows)
+    mismatch_notes = []
+    if float_tolerant:
+        mismatch_notes.append(f"{float_tolerant} within {MAX_ULPS} ULP")
+    if diff_truncated:
+        mismatch_notes.append(f"{diff_truncated} diff truncated")
+    mismatch_suffix = f" ({', '.join(mismatch_notes)})" if mismatch_notes else ""
     line = (f"matches {counts['match']} nonempty / {counts['match_empty']} empty | "
-            f"mismatches {counts['mismatch']} | local errors {counts['local_error']} "
+            f"mismatches {counts['mismatch']}{mismatch_suffix} | local errors {counts['local_error']} "
             f"({undiagnosed} without a diagnostic) | broken {counts['broken']} | unknown {counts['unknown']} | "
             f"warehouse passes {warehouse_pass}/{len(rows)} eligible | set aside {len(set_aside)}")
     report = write_report(args, "paired-report.json", {
         "scoreboard": line, "counts": dict(counts), "warehouse_pass": warehouse_pass,
-        "local_errors_without_diagnostic": undiagnosed, "run_dir": str(run_dir),
+        "local_errors_without_diagnostic": undiagnosed,
+        "float_tolerant_mismatches": float_tolerant,
+        "float_tolerance_max_ulps": MAX_ULPS,
+        "diff_truncated": diff_truncated,
+        "run_dir": str(run_dir),
         "execution": evidence, "cases": rows, "set_aside": set_aside,
     })
     shutil.copyfile(report, run_dir / report.name)
-    md = [f"# Paired unit tests\n\n{line}\n", "| model | class | expect rows | detail |", "|---|---|---|---|"]
+    md = [f"# Paired unit tests\n\n{line}\n"]
+    if diff_truncated:
+        md.append(
+            f"> **Warning:** {diff_truncated} mismatch diff table(s) were truncated by dbt "
+            "(hidden rows or columns are not shown and are never credited as float-tolerant).\n"
+        )
+    md += ["| model | class | expect rows | detail |", "|---|---|---|---|"]
     order = lambda r: (r["class"] not in {"mismatch", "local_error"}, r["model"])  # noqa: E731
     for r in sorted(rows, key=order):
         detail = r["reason"] or ((r["local"] or {}).get("message") or "")
+        if r["class"] == "mismatch":
+            tags = []
+            if r["float_tolerant"]:
+                tags.append(f"float-only <= {MAX_ULPS} ULP")
+            if r["diff_truncated"]:
+                tags.append("diff truncated")
+            if tags:
+                detail = f"[{', '.join(tags)}] {detail}".strip()
         if r["class"] == "unknown" and not r["reason"]:
             remote = (r["remote"] or {}).get("status") or "missing"
             local = (r["local"] or {}).get("status") or "missing"
@@ -1169,7 +1328,8 @@ def main() -> int:
         return 2
     adapter = json.loads(args.manifest.read_text())["metadata"].get("adapter_type")
     if adapter not in SUPPORTED_ADAPTERS:
-        print(f"this kit supports Snowflake projects only (manifest adapter_type: {adapter!r})", file=sys.stderr)
+        supported = ", ".join(sorted(SUPPORTED_ADAPTERS))
+        print(f"this kit supports {supported} projects only (manifest adapter_type: {adapter!r})", file=sys.stderr)
         return 2
     return {
         "inventory": command_inventory,

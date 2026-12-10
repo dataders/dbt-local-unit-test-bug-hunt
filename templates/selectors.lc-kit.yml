@@ -1,5 +1,5 @@
   # ---------------------------------------------------------------------------
-  # LOCAL-COMPUTE BUG HUNT (--compute local). Local-only; do not commit.
+  # LOCAL-COMPUTE BUG HUNT (--compute sidecar). Local-only; do not commit.
   # Paste these entries under the `selectors:` key of your project's
   # selectors.yml (create the file with a top-level `selectors:` if you have
   # none). They are the only edit the kit makes to your project.

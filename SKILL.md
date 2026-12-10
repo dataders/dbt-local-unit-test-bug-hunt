@@ -1,11 +1,11 @@
 ---
 name: local-compute-bug-hunt
-description: Run a user's own Snowflake dbt project under dbt Fusion local compute (`--compute local`) and surface where it diverges from the warehouse. Set up, pull, run, paired unit tests, classify, minimize, and write one deduplicated markdown bug ledger for a human at dbt Labs. Use when someone wants to find, reproduce, or report local-compute conformance bugs in their project. Discovery and reporting only, never patching Fusion.
+description: Run a user's own Snowflake or BigQuery dbt project under dbt Fusion local compute (`--compute sidecar`) and surface where it diverges from the warehouse. Set up, pull, run, paired unit tests, classify, minimize, and write one deduplicated markdown bug ledger for a human at dbt Labs. Use when someone wants to find, reproduce, or report local-compute conformance bugs in their project. Discovery and reporting only, never patching Fusion.
 ---
 
 # Local-compute bug hunt
 
-You help a user find where dbt Fusion's local execution (`--compute local`,
+You help a user find where dbt Fusion's local execution (`--compute sidecar`,
 DuckDB) disagrees with their warehouse on **their own dbt project**, and
 write it up for a human triager at dbt Labs. The project is the test suite;
 the warehouse is the oracle.
@@ -18,15 +18,16 @@ only **local unit tests**: the `compute: local` unit-test config, enabled
 with `DBT_ENGINE_EXPERIMENTAL_LOCAL_UNIT_TESTS=true`
 ([`compute` config](https://docs.getdbt.com/reference/resource-configs/compute), [run unit tests
 locally](https://docs.getdbt.com/docs/build/unit-tests#run-unit-tests-locally)). The paired tests use exactly that. The
-`--compute local` CLI flag, whole-project `dbt run --compute local`, and
-`dbt pull` work on current Fusion builds but are **not** publicly
-documented. Present them to the user as experimental, describe only what
-you observe, and never claim how they work internally. Error messages may
-say `sidecar`, which means `local`.
+`--compute sidecar` CLI flag (listed in `dbt run/test/pull --help`),
+whole-project `dbt run --compute sidecar`, and `dbt pull` work on current
+Fusion builds but are **not** publicly documented. Present them to the user as
+experimental, describe only what you observe, and never claim how they work
+internally. Always use `--compute sidecar` on the CLI; per-test unit-test YAML
+uses `compute: local`.
 
-**Snowflake projects only.** The scripts generate Snowflake SQL and refuse
-any other `adapter_type`. If the user's project is on another warehouse, say
-so and stop. Don't try to adapt the kit.
+**Snowflake and BigQuery projects only.** The scripts generate Snowflake or
+BigQuery SQL and refuse any other `adapter_type`. If the user's project is on
+another warehouse, say so and stop. Don't try to adapt the kit.
 
 Paths below are relative to this kit's directory (call it `$KIT`). The human
 docs in `$KIT/docs/` explain every step in depth. Read the relevant one
@@ -79,19 +80,23 @@ before a step you have not done before in this session.
 
 ### 0. Set up (once)
 
-* Confirm the project is on Snowflake (`adapter_type` in
+* Confirm the project is on Snowflake or BigQuery (`adapter_type` in
   `target/manifest.json` after `dbt parse`, or the profile's `type`).
 * `export DBT_ENGINE_EXPERIMENTAL_LOCAL_UNIT_TESTS=true` (the documented
   opt-in. Without it, `compute: local` fails with `InvalidConfig (dbt1005)`
   naming the variable).
 * Confirm `dbt --version` is a Fusion build that runs locally:
-  `dbt show --compute local --inline "select 1 as ok"`. Record the version:
-  it goes in every entry.
+  `dbt show --compute sidecar --inline "select 1 as ok"`. Record the version:
+  it goes in every entry. (First run auto-downloads `dbt-db-runner`; Linux and
+  macOS only.)
 * Confirm warehouse auth works read-only: `dbt show --compute remote
-  --inline "select 1 as ok"`. Recommend key-pair / service-account auth
-  over browser SSO for anything long ([docs/pull.md](docs/pull.md#auth-and-warehouse-load)).
-  With SSO, repeat the check right before every long pull.
-* Record the Snowflake session time zone (`show parameters like
+  --inline "select 1 as ok"`. On Snowflake, recommend key-pair / service-account
+  auth over browser SSO for anything long ([docs/pull.md](docs/pull.md#auth-and-warehouse-load)),
+  and consider setting `STATEMENT_TIMEOUT_IN_SECONDS` / `ABORT_DETACHED_QUERY`
+  so timed-out client calls do not leave orphan queries running. On BigQuery,
+  confirm ADC / `gcloud auth` is fresh. With SSO, repeat the check right before
+  every long pull.
+* On Snowflake, record the session time zone (`show parameters like
   'TIMEZONE' in session`) and the host's (`date +%Z`). Whole-hour timestamp
   shifts later are almost always this ([docs/reading-results.md](docs/reading-results.md#time-zones)).
 * Add the probe and ledger selectors from `templates/selectors.lc-kit.yml`
@@ -123,9 +128,11 @@ affected model, and continue.
 ### 2. Run (experimental, undocumented)
 
 ```bash
-dbt run --selector local_dag --compute local
+dbt run --selector local_dag --compute sidecar
 cp target/run_results.json lc-local-<n>.json
-uv run $KIT/scripts/lc_compare.py --local lc-local-<n>.json --ledger BUG_LEDGER.md
+uv run $KIT/scripts/lc_compare.py --local lc-local-<n>.json \
+  --pull-failures target/db/sessions/last/pull/failures/relations.json \
+  --ledger BUG_LEDGER.md
 ```
 
 Prefer `dbt run` (models) for the probe. Local data tests on sampled data
@@ -145,13 +152,18 @@ uv run $KIT/scripts/lc_fixtures.py inventory
 uv run $KIT/scripts/lc_fixtures.py all --select '<glob>'     # scaffold + harvest + verify
 ```
 
-Never add a global `--compute local` (or `DBT_COMPUTE`) to these runs: it
+Never add a global `--compute sidecar` (or `DBT_COMPUTE`) to these runs: it
 drops the `compute: remote` copies from the schedule.
 
 Start with a slice (one folder) and widen. Read
 `target/lc-kit/paired-report.md`: each `mismatch` shows a diff whose cells
-read `warehouse -> local`. Each verification keeps its evidence under
-`target/lc-kit/runs/`. Keep the raw reports, logs and fixtures private.
+read `warehouse -> local`. `verify` passes `--limit -1` and uses a wide PTY
+on Linux so dbt does not truncate wide diff tables; if a diff table is still
+truncated, the report flags it (`diff truncated`) and never credits it as
+float-tolerant. Mismatches where every changed cell is within 4 ULP of
+`FLOAT64` are also noted as a secondary count (`within 4 ULP`). Each
+verification keeps its evidence under `target/lc-kit/runs/`. Keep the raw
+reports, logs and fixtures private.
 Rule out ties, float last digits (run local
 twice), whole-hour time-zone shifts, and "now" effects before calling it a
 bug. Report `match_empty` as agreement on zero rows. Review `unknown` for
@@ -175,7 +187,7 @@ selector, exclusions, target, sample): narrowing the selection changes what
 is pulled versus built. Then take one example and reduce it to the smallest SQL
 that still differs: drop columns, then replace inputs with literals. Run it
 as a throwaway **model** with `dbt show --select lc_repro --compute remote`
-and `--compute local`, not `--inline`, which may skip local translation.
+and `--compute sidecar`, not `--inline`, which may skip local translation.
 One repro showing several unrelated differences becomes several entries.
 Delete the throwaway model afterwards.
 

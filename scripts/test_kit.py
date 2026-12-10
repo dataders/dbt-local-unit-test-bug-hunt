@@ -71,12 +71,49 @@ def test_identifier_quoting():
     assert fx.identifier('my "col"') == '"my ""col"""'
 
 
-def test_refuses_non_snowflake_projects(tmp_path, monkeypatch, capsys):
+def test_refuses_unsupported_adapters(tmp_path, monkeypatch, capsys):
     manifest = tmp_path / "manifest.json"
-    manifest.write_text('{"metadata": {"project_name": "p", "adapter_type": "bigquery"}, "nodes": {}}')
+    manifest.write_text('{"metadata": {"project_name": "p", "adapter_type": "postgres"}, "nodes": {}}')
     monkeypatch.setattr(sys, "argv", ["lc_fixtures.py", "inventory", "--manifest", str(manifest)])
     assert fx.main() == 2
-    assert "Snowflake projects only" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "bigquery, snowflake" in err and "postgres" in err
+
+
+def test_accepts_bigquery_adapter_and_generates_bigquery_sql(tmp_path, monkeypatch):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"metadata": {"project_name": "p", "adapter_type": "bigquery"}, "nodes": {}}')
+    monkeypatch.setattr(sys, "argv", [
+        "lc_fixtures.py", "inventory", "--manifest", str(manifest), "--work-dir", str(tmp_path / "work"),
+    ])
+    assert fx.main() == 0
+
+    assert fx.row_json_expr("bigquery") == "to_json_string(t)"
+    assert fx.identifier("my col", "bigquery") == "`my col`"
+    assert fx.identifier("a`b", "bigquery") == "`a\\`b`"
+    assert fx.sql_string("it's\na\\b", "bigquery") == "'it\\'s\\na\\\\b'"
+    assert fx.literal({"k": "v"}, "JSON", "bigquery") == "parse_json('{\"k\": \"v\"}')"
+    assert fx.literal(True, "BOOL", "bigquery") == "cast(true as BOOL)"
+
+    schema = [
+        ["id", "INT64"],
+        ["tags", "ARRAY<STRING>"],
+        ["meta", "STRUCT<a INT64>"],
+        ["payload", "JSON"],
+        ["raw_bytes", "BYTES"],
+    ]
+    rows, note = fx.project_rows(
+        [{"id": 1, "tags": ["x"], "meta": {"a": 1}, "payload": {"k": 1}, "raw_bytes": "abc"}],
+        schema,
+        anonymize_pii=False,
+        adapter="bigquery",
+    )
+    assert rows == [{"id": 1, "tags": None, "meta": None, "payload": {"k": 1}, "raw_bytes": None}]
+    assert note["nulled_unsupported"] == ["meta", "raw_bytes", "tags"]
+    sql = fx.rows_sql(rows, schema, adapter="bigquery")
+    assert "cast(null as ARRAY<STRING>) as tags" in sql
+    assert "cast(null as STRUCT<a INT64>) as meta" in sql
+    assert "parse_json('{\"k\": 1}') as payload" in sql
 
 
 def test_anonymize_only_pii_columns_and_is_stable():
@@ -138,7 +175,9 @@ def test_verify_requires_harvest_and_retains_fresh_evidence(tmp_path, monkeypatc
                 file.write("# edited after harvest\n")
     fx.write_report(args, "harvest-report.json", {"fixture_sha256": harvest})
 
-    def fake_dbt(_, argv, label, *, log_dir):
+    def fake_dbt(_, argv, label, *, log_dir, use_pty=False):
+        assert "--limit" in argv and argv[argv.index("--limit") + 1] == "-1"
+        assert use_pty is True
         names = argv[argv.index("--select") + 1:argv.index("--target-path")]
         assert all("unharvested" not in name and "edited" not in name for name in names)
         target = Path(argv[argv.index("--target-path") + 1])
@@ -178,7 +217,7 @@ def test_verify_requires_harvest_and_retains_fresh_evidence(tmp_path, monkeypatc
     assert report["execution"]["invocation_id"] == "synthetic-1"
     assert (first / "verify.log").exists()
 
-    def no_artifact(_, argv, label, *, log_dir):
+    def no_artifact(_, argv, label, *, log_dir, use_pty=False):
         return fx.Run(argv, 124, 0.1, "", "")
 
     monkeypatch.setattr(fx, "run_dbt", no_artifact)
@@ -298,3 +337,28 @@ def test_expect_drops_unrepresentable_and_requested_columns():
 def test_backslashes_survive_snowflake_string_escapes():
     assert fx.sql_string('{"a": "say \\"hi\\""}') == "'{\"a\": \"say \\\\\"hi\\\\\"\"}'"
     assert fx.literal('{"p": "C:\\\\x"}', "VARIANT").count("\\\\\\\\") == 1
+
+
+def test_strip_ansi_and_diff_verdict_float_tolerance_and_truncation():
+    pty_out = (
+        "\x1b]0;title\x07spinner\r\x1b[31mTest failed: lc_kit__m__f3__local\x1b[0m\r\n"
+        "│ ID │ VAL │\r\n"
+        "│ 1 │ 1.0000000000000000 -> 1.0000000000000002 │\r\n"
+        "=== Summary ===\r\n"
+    )
+    blocks = fx.failure_blocks(pty_out)
+    assert "lc_kit__m__f3__local" in blocks
+    v = fx.diff_verdict(blocks["lc_kit__m__f3__local"])
+    assert v == {"changed_cells": 1, "tolerant_pass": True, "truncated": False}
+
+    # BIGNUMERIC scale-9 precision gap must NOT pass float tolerance.
+    bignum = "│ 41752.400000000 -> 41752.400000004 │"
+    assert fx.diff_verdict(bignum)["tolerant_pass"] is False
+
+    # Truncated table is NEVER credited as float-tolerant.
+    trunc = (
+        "│ 1.0000000000000000 -> 1.0000000000000002 │\n"
+        "(1 rows, 62 columns, showing only 29 columns)"
+    )
+    tv = fx.diff_verdict(trunc)
+    assert tv["truncated"] is True and tv["tolerant_pass"] is False

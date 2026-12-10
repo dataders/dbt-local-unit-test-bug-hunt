@@ -8,18 +8,17 @@
 > it on yours.
 
 `dbt pull` copies the data a selection needs from your warehouse to your
-machine, so that `dbt run --compute local` can build that selection on a
+machine, so that `dbt run --compute sidecar` can build that selection on a
 local DuckDB engine. It is the only step of the bug hunt that reads row data
 from the warehouse (the fixture generator in
 [paired-unit-tests.md](paired-unit-tests.md) is the other, and it is
 optional).
 
-Facts below were first observed on `dbt 2.1.0.dev20261019` and updated from a
-larger campaign on two production-sized Snowflake projects (roughly 1,100-1,700
-models each) on Fusion builds from early November 2026. Pull is moving fast, so
-**preview before you pull** (`--preview`, below) and trust what it prints over
-this page. Where a behavior below was being fixed at the time of writing, it
-says so: re-check it on your build before you record it.
+Facts below were first observed on `dbt 2.1.0.dev20261019`, refined across
+production-sized Snowflake and BigQuery projects (1,000+ models) in November
+and December 2026, and checked against `dbt 2.1.0.dev20261208`. Pull is moving
+fast, so **preview before you pull** (`--preview`, below) and trust what it
+prints over this page.
 
 ## What gets pulled: the frontier
 
@@ -60,8 +59,10 @@ what the models need.
 ## Pull reads your target, not production
 
 Pull reads each frontier relation from the database and schema **the target
-you pass** would build it in. `--defer` and `--state` have no effect on pull.
-On a dev target, that means:
+you pass** would build it in. Current builds expose `--defer` and `--state` on
+`dbt pull --help`, though behavior can still vary with aliases and custom
+schemas — always check `--preview` to see which relation each input actually
+resolves to. On a dev target without deferral, that means:
 
 * an upstream model that was **never built in your dev schema** fails to pull
   (`Object ... does not exist or not authorized`), and every child then fails
@@ -106,9 +107,9 @@ dbt pull --selector local_dag --sample '{"start": "2024-07-01", "end": "2024-07-
   fails or builds with fewer columns. `distinct` without `order by` can also
   reorder generated columns. Pull the lookup tables those macros read whole,
   or with a much larger sample, before you call it a bug.
-* Caveats on this page about `max_rows` with time windows,
-  `--indirect-selection`, and `--selector` on pull were being fixed in
-  November 2026. Check them on your build with `--preview`.
+* Named `--selector` exclusions on `dbt pull` now have regression coverage on
+  December 2026 builds; still check `--preview` for `--indirect-selection` and
+  time-window `max_rows` on your build.
 
 **Choosing a sample size.** 1000 rows is a good default: big enough to hit
 most `CASE` branches, small enough to pull a large project in minutes. Raise
@@ -117,16 +118,19 @@ filters to a rare value and comes out empty. Lower it for very wide tables.
 
 ## Where the data lands
 
-Pulled data lives under the **target path**. The layout depends on the build:
+Pulled data lives under the **target path**:
 
 ```text
-# builds from November 2026
-target/db/state/<database>.db                                   # DuckDB tables the local run reads
-target/db/sessions/last/pull/<database>/<schema>/<table>/output.parquet   # staging, kept
-target/db/sessions/last/pull/failures/relations.json            # which relations failed to pull, and why
-# the October 2026 build used in the dry run
-target/data/<database>/<schema>/<table>/output.parquet
+target/db/state/<database>.db                                          # DuckDB tables the local run reads
+target/db/sessions/last/pull/<database>/<schema>/<table>/output.parquet # staging, kept
+target/db/sessions/last/pull/failures/relations.json                   # which relations failed to pull, and why
 ```
+
+(Older October 2026 builds wrote directly to `target/data/...`.)
+
+The local runner (`dbt-db-runner`, backed by dbt's `DuckDBExtended` driver) is
+auto-downloaded on first use (60s download timeout; Linux and macOS only, not
+Windows).
 
 The Parquet staging is kept after the load, so plan for about **twice** the
 downloaded size on disk.
@@ -135,7 +139,10 @@ The local engine reads that state, so **`pull` and the local `run` must use
 the same `--target-path`** (and the same `--target` / profile, see
 [source-schemas.md](source-schemas.md)). A run with a different target path
 fails with `Table '...' does not exist in schema ...`. Every relation fails
-with the same message, which is how you recognize it.
+with the same message, which is how you recognize it. Pass
+`--pull-failures target/db/sessions/last/pull/failures/relations.json` to
+`lc_compare.py` so failures caused by a failed pull are separated from
+local-compute candidates.
 
 Inspect a pulled relation's staged Parquet with DuckDB (use the
 `target/data/...` path on older builds):
@@ -178,8 +185,14 @@ fill the disk.
   relation, and took more than 15 minutes on one big project.
 * **Expensive views can hang a pull.** `LIMIT` cannot short-circuit a view
   that, say, ranks all of history, and pull has no per-relation timeout.
-  Killing dbt does not cancel the warehouse query: cancel it in Snowflake
-  (`select system$cancel_query('<id>')`) as well. Cut or block such views.
+  Killing dbt does not cancel the warehouse query: on Snowflake, cancel it
+  (`select system$cancel_query('<id>')`) and set `STATEMENT_TIMEOUT_IN_SECONDS`
+  and `ABORT_DETACHED_QUERY` on your test role/session so timed-out client
+  calls do not leave orphan queries running. On BigQuery, cancel the job in
+  Cloud Console or `bq cancel`. Cut or block such views.
+* **BigQuery auth.** Reauthentication failures (`invalid_rapt` or expired ADC)
+  require `gcloud auth application-default login` (or `gcloud auth login`)
+  before retrying.
 * A bare `dbt pull` (no selection) also tries sources that nothing selected
   uses, for example from disabled packages, and those can fail. Always pull
   with the same selection you run.

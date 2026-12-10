@@ -33,7 +33,7 @@ uv run $KIT/scripts/lc_ledger.py next-id BUG_LEDGER.md
   -- models/lc_repro.sql
   select (select listagg(x, ',') from (select 'x' as x where 1 = 0)) as v
   ```
-  `dbt show --select lc_repro --compute remote` vs `--compute local`
+  `dbt show --select lc_repro --compute remote` vs `--compute sidecar`
 - **Kind:** dialect
 - **Suspected layer:** translation (aggregate empty-input semantics). Hypothesis, not verified.
 - **Claim boundary:** Snowflake only; one binary; not checked against dbt Labs' tracker.
@@ -110,7 +110,7 @@ the dialect gap: it is the thing to fix.
    your real project) and confirm both sides:
    ```bash
    dbt show --select lc_repro --compute remote --output json
-   dbt show --select lc_repro --compute local --output json
+   dbt show --select lc_repro --compute sidecar --output json
    ```
    Use `--select` on a model, not `--inline`. Inline SQL may skip the local
    translation step, so its result is not a valid repro.
@@ -133,20 +133,23 @@ the result in the claim boundary. You don't have to: the triager does that.
 
 ### Families seen so far
 
-Families that came up repeatedly on large projects in November 2026, on
-Snowflake and on BigQuery. Some are fixed on newer builds and some are not:
-check on yours. If yours matches one, it is still worth an entry (with your
-Affects count), but one entry per family, not per function call.
+Families that came up repeatedly on large Snowflake and BigQuery projects
+through December 2026. Many early-November families have since landed on
+`main` (noted below), so always verify against your own `dbt --version`. If
+yours matches one, it is still worth an entry (with your Affects count), but
+one entry per family, not per function call.
 
 #### Both warehouses
 
 * **Window frames**: a window `order by` with no explicit frame should
   default to a `RANGE` frame, so rows with equal sort keys share one running
-  total. Locally they could be summed one row at a time.
-* **Float sums**: a `sum` over floats can differ in the last digits, even
-  between two local runs ([reading-results.md](reading-results.md#paired-unit-tests)).
+  total.
+* **Float sums**: a `sum` over floats can differ in the last digits (compensated
+  float `SUM` landed in late Nov 2026, reducing drift; `lc_fixtures.py verify`
+  also reports a secondary `<= 4 ULP` count).
 * **Errors from unused columns**: a local-only error from a column that a
-  shared CTE defines but the failing query never uses.
+  shared CTE defines but the failing query never uses (narrowing shared CTEs
+  landed in Dec 2026).
 * **Recursive CTEs**: column names or scope lost in recursive or shared
   subqueries.
 * **Incremental models**: strategy details not applied locally, for example
@@ -155,6 +158,10 @@ Affects count), but one entry per family, not per function call.
   (`run_query`, `get_relations_by_pattern`, information-schema lookups)
   returning nothing, or failing to translate, under local compute
   ([source-schemas.md](source-schemas.md#names)).
+* **SQL UDFs**: correlated/nested/nullary SQL UDFs in local unit tests
+  (major Snowflake/BigQuery SQL UDF fixes landed in Dec 2026; check your build).
+* **`FULL OUTER JOIN ... USING`**: coalesced key columns (fixed for Snowflake
+  and BigQuery in Dec 2026).
 
 #### Snowflake
 
@@ -166,51 +173,55 @@ Affects count), but one entry per family, not per function call.
   lambdas.
 * **NULL and empty-input semantics**: `COUNT_IF` over all NULLs,
   `ARRAY_APPEND` and `ARRAY_DISTINCT` with NULLs, `REGEXP_SUBSTR` with no
-  match, `DIV0`/`DIV0NULL` with a bare NULL, `LISTAGG` over zero rows.
-* **`VARIANT` and arrays**: subscripts (`v[0]`, `v:path`), `ARRAY_SLICE`
-  bounds, `LATERAL FLATTEN`, arrays turned to strings, `PARSE_JSON`
-  strictness.
+  match, `DIV0`/`DIV0NULL` with a bare NULL, `LISTAGG` over zero rows,
+  `UNPIVOT` NULL rows (fixed in Dec 2026).
+* **`VARIANT` and arrays**: native Snowflake `VARIANT` and semi-structured
+  pull/hydration landed in late Nov / Dec 2026; watch for remaining edge cases
+  in subscripts (`v[0]`, `v:path`), `ARRAY_SLICE` bounds, `LATERAL FLATTEN`,
+  and `PARSE_JSON` strictness.
 * **Epochs and timestamps**: numbers or `VARIANT` values cast to
-  `TIMESTAMP_*` (`TRY_TO_TIMESTAMP`, `::timestamp_ntz`) read as epoch
-  seconds, epoch date parts, precision arguments of timestamp helpers.
+  `TIMESTAMP_*` (`TRY_TO_TIMESTAMP`, `::timestamp_ntz`), epoch date parts,
+  `TO_DATE`/`TRY_TO_DATE` formats (native parser and `YYYYMMDD`/`YYYYMM`
+  landed in Dec 2026).
 * **Calendar math**: `DATEDIFF(week, ...)` counted by Monday boundaries,
   `DATEADD` for weeks and quarters, `ADD_MONTHS` at month end, `DATEDIFF`
   over mixed date and timestamp operands.
-* **Numbers**: wide `NUMBER(38, s)` values, decimal literals cast to
-  `FLOAT`, `MEDIAN` midpoints, `TRY_TO_NUMBER` scale.
+* **Numbers**: wide `NUMBER(38, s)` values, `AVG` of `NUMBER` typing (fixed in
+  Dec 2026), decimal literals cast to `FLOAT`, `MEDIAN` midpoints,
+  `TRY_TO_NUMBER` scale.
 * **Formatting and parsing**: `TO_CHAR` format models, `SPLIT_PART` with
-  part 0 or an empty delimiter.
-* **Set operations**: `EXCEPT`/`INTERSECT` duplicate handling.
-* **Time zones**: whole-hour shifts on `TIMESTAMP_LTZ`, and
-  `TIMESTAMP_TZ` dates or text that depend on the host time zone
-  ([reading-results.md](reading-results.md#time-zones)).
+  part 0 or an empty delimiter, `VARCHAR(n)` cast length (enforced in Dec 2026).
+* **Set operations**: `EXCEPT`/`INTERSECT` duplicate handling, `UNION`
+  deduplication under `UNION ALL` (fixed in Dec 2026).
+* **Time zones**: whole-hour shifts on `TIMESTAMP_LTZ` when Snowflake session
+  TZ differs from local compute (host-TZ-independent `TIMESTAMP_TZ`/`LTZ` and
+  session TZ in native `VARIANT` helpers landed in late Nov / Dec 2026; see
+  [reading-results.md](reading-results.md#time-zones)).
 
-#### BigQuery (for reference)
-
-The kit's scripts support Snowflake only. These are listed so a BigQuery
-user hunting by hand can recognize them; they come from one large project,
-so coverage is thinner than for Snowflake.
+#### BigQuery
 
 * **Untranslated functions or clauses**: `UNPIVOT`, `APPROX_QUANTILES`,
   `JSON_VALUE_ARRAY`, `NORMALIZE`, one-argument `SPLIT`, `INSTR` with
   position and occurrence, `EXTRACT(WEEK(<WEEKDAY>))`, `COLLATE`, the
   `SAFE.` prefix and `SAFE_DIVIDE`, SQL UDFs with `ANY TYPE` arguments or no
-  `RETURNS`.
+  `RETURNS` (many BigQuery text/byte/UDF fixes landed in Dec 2026).
 * **NULL semantics**: `CONCAT`, `ARRAY_TO_STRING`, `LEAST` and
   `ARRAY_CONCAT` with a NULL argument; NULL arrays (BigQuery returns an
   empty array); default NULL placement in `ORDER BY`.
 * **`NUMERIC` and `BIGNUMERIC`**: inexact division, `NUMERIC` cast to
   `STRING` with padding or trailing zeros, boundary literals, `BIGNUMERIC`
-  refused.
-* **Dates**: `FORMAT_DATE` specifiers, `LAST_DAY` with `WEEK`/`ISOYEAR`
-  parts, `DATE_DIFF`/`DATETIME_DIFF` of timestamps, `EXTRACT(WEEK)`.
+  scale-9 rounding gaps.
+* **Dates**: `FORMAT_DATE` specifiers and `LAST_DAY` with `WEEK`/`ISOYEAR`
+  parts (fixes landed in late Nov 2026), `DATE_DIFF`/`DATETIME_DIFF` of
+  timestamps, `EXTRACT(WEEK)`.
 * **Arrays, structs, `UNNEST`**: `UNNEST ... WITH OFFSET`, correlated
   `JOIN UNNEST`, positional structs coming back NULL, empty structs,
   `ARRAY_AGG(... LIMIT n)` ignoring the limit, `REGEXP_EXTRACT_ALL` returning
   the whole match instead of the capturing group, struct casts.
 * **`BYTES`**: `LENGTH` of bytes, bytes-literal escapes, `SHA` digests.
 * **Types and joins**: string literals in `CASE` branches next to a typed
-  branch, `FULL OUTER JOIN ... USING` key columns, nested table aliases.
+  branch, `FULL OUTER JOIN ... USING` key columns (fixed in Dec 2026), nested
+  table aliases.
 * **Framework**: project IDs with a hyphen left unquoted in local DDL,
   `insert_overwrite` incrementals (`_dbt_max_partition`, `partition_by`),
   local columns given the wrong warehouse's types, backtick identifiers in

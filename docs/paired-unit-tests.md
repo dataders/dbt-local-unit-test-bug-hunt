@@ -16,7 +16,7 @@ export DBT_ENGINE_EXPERIMENTAL_LOCAL_UNIT_TESTS=true
 
 The script also sets that variable for its own dbt calls.
 
-**Do not add a global `--compute local`** (or `DBT_COMPUTE=local`) to the
+**Do not add a global `--compute sidecar`** (or `DBT_COMPUTE=sidecar`) to the
 verify run. Under the global flag, unit tests configured `compute: remote`
 are **dropped from the schedule**, not run on the warehouse, so every case
 comes out `unknown`. The per-test `compute` config is what makes the pair
@@ -182,19 +182,29 @@ inputs that produce rows, such as fixtures with matching join keys.
 **Views and slow inputs.** Sampling a view runs the view, and `limit` does
 not stop a view that ranks or aggregates all of history. When a batch times
 out, the generator splits it and retries, which runs the slow view again.
-If scaffold stalls, rerun it with a small `--batch-size` and a shorter
-`--timeout` for that selection, or leave the model out.
+Killing dbt on a client-side timeout does **not** cancel the running warehouse
+query: on Snowflake, set `STATEMENT_TIMEOUT_IN_SECONDS` and
+`ABORT_DETACHED_QUERY` on your test role/session so timed-out queries do not
+stay running. If scaffold stalls, rerun it with a small `--batch-size` and a
+shorter `--timeout` for that selection, or leave the model out.
 
-## Snowflake only
+## Snowflake and BigQuery
 
-The generator writes Snowflake SQL. Rows are batched with
-`to_json(object_construct_keep_null(*))`, semi-structured values are written as
-`cast(parse_json('…') as VARIANT/OBJECT/ARRAY)`, and fixture casts use
-Snowflake type names. Backslashes in fixture strings are doubled, because
-Snowflake string literals process backslash escapes. It refuses to run on a project whose manifest
-`adapter_type` is anything other than `snowflake`. Columns of type `BINARY`,
-`GEOGRAPHY`, `GEOMETRY`, or `VECTOR` are nulled in fixtures and noted in the
-scaffold report.
+The generator dispatches on the manifest's `adapter_type` and supports
+**Snowflake** and **BigQuery** (other adapters are refused):
+
+* **Snowflake:** rows are batched with `to_json(object_construct_keep_null(*))`,
+  semi-structured values are written as
+  `cast(parse_json('…') as VARIANT/OBJECT/ARRAY)`, backslashes in fixture
+  strings are doubled, and non-simple identifiers are double-quoted. Columns
+  of type `BINARY`, `VARBINARY`, `GEOGRAPHY`, `GEOMETRY`, or `VECTOR` are
+  nulled in fixtures and noted in the scaffold report.
+* **BigQuery:** rows are batched with `to_json_string(t)`, `JSON` values are
+  written as `parse_json('…')`, string literals use backslash escaping, and
+  non-simple identifiers are backtick-quoted. Columns of type `BYTES`,
+  `GEOGRAPHY`, `RANGE`, `INTERVAL`, `ARRAY<...>`, or `STRUCT<...>` are nulled
+  in fixtures (their exact type is preserved via `cast(null as <type>)`) and
+  noted in the scaffold report.
 
 ## Limits
 
